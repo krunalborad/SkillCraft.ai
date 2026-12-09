@@ -158,4 +158,4 @@ http://localhost:8080
 
 # 🔗 Project Links
 
-### 🌐 Live Demo: https://skill-craft-gold.vercel.app
+### 🌐 Live Demo: https://skill-craft-ai.vercel.app
