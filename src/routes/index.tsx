@@ -3,7 +3,8 @@ import { Hero } from "@/components/sections/Hero";
 import { Features } from "@/components/sections/Features";
 import { CoursesPreview } from "@/components/sections/CoursesPreview";
 import { HowItWorks } from "@/components/sections/HowItWorks";
-import { Testimonials } from "@/components/sections/Testimonials";
+import { WhoItsFor } from "@/components/sections/WhoItsFor";
+import { Faq } from "@/components/sections/Faq";
 import { CtaBanner } from "@/components/sections/CtaBanner";
 
 export const Route = createFileRoute("/")({
@@ -17,7 +18,8 @@ function Index() {
       <Features />
       <CoursesPreview />
       <HowItWorks />
-      <Testimonials />
+      <WhoItsFor />
+      <Faq />
       <CtaBanner />
     </>
   );

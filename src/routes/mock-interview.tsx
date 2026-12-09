@@ -41,14 +41,6 @@ export const Route = createFileRoute("/mock-interview")({
   component: MockInterviewPage,
 });
 
-const ROUNDS = [
-  { id: "technical", label: "Technical", desc: "Core CS, coding, and role fundamentals" },
-  { id: "behavioural", label: "Behavioural", desc: "STAR stories, teamwork, conflict" },
-  { id: "system design", label: "System Design", desc: "Architecture, scale, trade-offs" },
-  { id: "hr screening", label: "HR Screening", desc: "Motivation, salary, culture fit" },
-  { id: "resume deep-dive", label: "Resume Deep-Dive", desc: "Projects and past work grilling" },
-] as const;
-
 const ROLES = [
   "Frontend Engineer",
   "Backend Engineer",
@@ -58,6 +50,85 @@ const ROLES = [
   "DevOps Engineer",
   "Product Designer",
   "QA Engineer",
+];
+
+const SYSTEM_DESIGN_ROLES = [
+  "Backend Engineer",
+  "Full-Stack Engineer",
+  "Frontend Engineer",
+  "Machine Learning Engineer",
+  "DevOps Engineer",
+];
+
+const BEHAVIOURAL_FOCUS = [
+  "General (a mix of everything)",
+  "Leadership and ownership",
+  "Handling failure and feedback",
+  "Deadlines and pressure",
+  "Working with stakeholders",
+];
+
+const HR_CANDIDATE_TYPES = [
+  "Fresher",
+  "Experienced professional",
+  "Career switcher",
+  "Returning after a career break",
+];
+
+type RoundDef = {
+  id: string;
+  label: string;
+  desc: string;
+  fieldLabel: string;
+  options: string[];
+  /** Text added before the selected value when it is sent to the AI */
+  prefix: string;
+  /** The resume round shows a text box instead of a dropdown */
+  resume?: boolean;
+};
+
+const ROUNDS: RoundDef[] = [
+  {
+    id: "technical",
+    label: "Technical",
+    desc: "Core CS, coding, and role fundamentals",
+    fieldLabel: "Role",
+    options: ROLES,
+    prefix: "",
+  },
+  {
+    id: "behavioural",
+    label: "Behavioural",
+    desc: "STAR stories, teamwork, conflict",
+    fieldLabel: "Focus area",
+    options: BEHAVIOURAL_FOCUS,
+    prefix: "Behavioural interview, focus: ",
+  },
+  {
+    id: "system design",
+    label: "System Design",
+    desc: "Architecture, scale, trade-offs",
+    fieldLabel: "Role",
+    options: SYSTEM_DESIGN_ROLES,
+    prefix: "System design interview for: ",
+  },
+  {
+    id: "hr screening",
+    label: "HR Screening",
+    desc: "Motivation, salary, culture fit",
+    fieldLabel: "Candidate type",
+    options: HR_CANDIDATE_TYPES,
+    prefix: "HR screening for a candidate who is a ",
+  },
+  {
+    id: "resume deep-dive",
+    label: "Resume Deep-Dive",
+    desc: "Projects and past work grilling",
+    fieldLabel: "Paste your resume or projects",
+    options: [],
+    prefix: "Resume deep-dive",
+    resume: true,
+  },
 ];
 
 const LEVELS = ["fresher", "intermediate", "senior"] as const;
@@ -101,13 +172,19 @@ function stopSpeakingBrowser() {
   }
 }
 
+// After this many restarts in a row with no speech recognised, give up
+// (protects against an endless loop on a network or microphone problem).
+const MAX_EMPTY_RESTARTS = 6;
+
 function MockInterviewPage() {
   const genFn = useServerFn(generateInterviewQuestions);
   const evalFn = useServerFn(evaluateInterview);
 
-  const [role, setRole] = useState(ROLES[0]);
-  const [company, setCompany] = useState("");
   const [round, setRound] = useState<string>(ROUNDS[0].id);
+  // The dropdown value for the current round (a role, a focus area, or a candidate type)
+  const [focus, setFocus] = useState<string>(ROUNDS[0].options[0]);
+  const [resumeText, setResumeText] = useState("");
+  const [company, setCompany] = useState("");
   const [difficulty, setDifficulty] = useState<string>("intermediate");
   const [count, setCount] = useState(5);
   const [voiceMode, setVoiceMode] = useState(true);
@@ -123,6 +200,28 @@ function MockInterviewPage() {
   const [speaking, setSpeaking] = useState(false);
   const [recording, setRecording] = useState(false);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+
+  // Voice-recording state kept in refs so the speech callbacks always see fresh values.
+  const shouldListenRef = useRef(false); // true until the user taps stop
+  const baseRef = useRef(""); // text already in the box when recording started
+  const committedRef = useRef(""); // finalised speech from this recording
+  const emptyRestartsRef = useRef(0);
+  const currentRef = useRef(0);
+  currentRef.current = current;
+
+  const roundDef = ROUNDS.find((r) => r.id === round) ?? ROUNDS[0];
+
+  // What we send to the AI as the "role": it always carries the round's context.
+  const roleLabel = roundDef.resume ? roundDef.prefix : `${roundDef.prefix}${focus}`;
+  // Short text for the header while the interview is running.
+  const shortLabel = roundDef.resume ? "Your resume" : focus;
+
+  const selectRound = (id: string) => {
+    const next = ROUNDS.find((r) => r.id === id) ?? ROUNDS[0];
+    setRound(next.id);
+    // Reset the dropdown so a value from another round is never sent by mistake.
+    setFocus(next.options[0] ?? "");
+  };
 
   const ask = (text: string) => {
     speakBrowser(
@@ -143,15 +242,103 @@ function MockInterviewPage() {
 
   useEffect(() => () => stopSpeakingBrowser(), []);
 
+  /* ---------------- Voice answering ---------------- */
+
+  // Writes base text + finalised speech + the live (interim) words into the answer box.
+  const writeAnswer = (interim: string) => {
+    const idx = currentRef.current;
+    const text = [baseRef.current, committedRef.current, interim]
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .join(" ");
+    setAnswers((prev) => {
+      const next = [...prev];
+      next[idx] = text;
+      return next;
+    });
+  };
+
+  const stopRecording = () => {
+    shouldListenRef.current = false;
+    try {
+      recognitionRef.current?.stop();
+    } catch {
+      /* already stopped */
+    }
+    setRecording(false);
+  };
+
+  const startRecognition = () => {
+    const SpeechRecognitionCtor = getSpeechRecognition();
+    if (!SpeechRecognitionCtor) return;
+
+    const recognition = new SpeechRecognitionCtor();
+    recognition.lang = "en-US";
+    // Keep listening through pauses, and show words while you speak.
+    recognition.continuous = true;
+    recognition.interimResults = true;
+
+    recognition.onresult = (event: any) => {
+      emptyRestartsRef.current = 0;
+      let interim = "";
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const result = event.results[i];
+        const piece: string = result[0]?.transcript ?? "";
+        if (result.isFinal) {
+          committedRef.current = `${committedRef.current} ${piece}`.trim();
+        } else {
+          interim += piece;
+        }
+      }
+      writeAnswer(interim);
+    };
+
+    recognition.onerror = (event: any) => {
+      const code = event?.error;
+      if (code === "not-allowed" || code === "service-not-allowed") {
+        toast.error("Microphone access is blocked. Allow it in the browser address bar and try again.");
+        stopRecording();
+      } else if (code === "audio-capture") {
+        toast.error("No microphone was found. Check that one is connected.");
+        stopRecording();
+      }
+      // "no-speech", "aborted" and "network" end the session; onend restarts it.
+    };
+
+    recognition.onend = () => {
+      // The browser can end a session on its own (long silence, time limit).
+      // If the user hasn't tapped stop, start listening again.
+      if (!shouldListenRef.current) {
+        setRecording(false);
+        return;
+      }
+      emptyRestartsRef.current += 1;
+      if (emptyRestartsRef.current > MAX_EMPTY_RESTARTS) {
+        toast.error("The microphone stopped responding. Tap the mic to try again.");
+        stopRecording();
+        return;
+      }
+      setTimeout(() => {
+        if (!shouldListenRef.current) return;
+        try {
+          startRecognition();
+        } catch {
+          stopRecording();
+        }
+      }, 250);
+    };
+
+    recognitionRef.current = recognition;
+    recognition.start();
+  };
+
   const toggleRecording = () => {
     if (recording) {
-      recognitionRef.current?.stop();
-      setRecording(false);
+      stopRecording();
       return;
     }
 
-    const SpeechRecognitionCtor = getSpeechRecognition();
-    if (!SpeechRecognitionCtor) {
+    if (!getSpeechRecognition()) {
       toast.error("Voice input isn't supported in this browser — try Chrome or Edge.");
       return;
     }
@@ -159,43 +346,46 @@ function MockInterviewPage() {
     stopSpeakingBrowser();
     setSpeaking(false);
 
-    const recognition = new SpeechRecognitionCtor();
-    recognition.lang = "en-US";
-    recognition.continuous = false;
-    recognition.interimResults = false;
-
-    recognition.onresult = (event: any) => {
-      const text = event.results?.[0]?.[0]?.transcript?.trim();
-      if (!text) {
-        toast.error("Didn't catch that — try speaking again.");
-        return;
-      }
-      setAnswers((prev) => {
-        const next = [...prev];
-        next[current] = [next[current]?.trim(), text].filter(Boolean).join(" ");
-        return next;
-      });
-    };
-
-    recognition.onerror = () => {
-      toast.error("Microphone access is needed to answer by voice.");
-      setRecording(false);
-    };
-
-    recognition.onend = () => {
-      setRecording(false);
-    };
-
-    recognitionRef.current = recognition;
-    recognition.start();
+    baseRef.current = answers[current] ?? "";
+    committedRef.current = "";
+    emptyRestartsRef.current = 0;
+    shouldListenRef.current = true;
     setRecording(true);
+    try {
+      startRecognition();
+    } catch {
+      stopRecording();
+    }
   };
 
+  // Turn the mic off when the question changes, and when leaving the page.
+  useEffect(() => {
+    stopRecording();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [current]);
+
+  useEffect(() => () => stopRecording(), []);
+
+  /* ---------------- Interview flow ---------------- */
+
   const start = async () => {
+    if (roundDef.resume && resumeText.trim().length < 80) {
+      toast.error("Paste your resume or a few project details first (at least a few lines).");
+      return;
+    }
+
     setLoading(true);
     setFeedback(null);
     try {
-      const res = await genFn({ data: { role, round, difficulty, count, company } });
+      const payload = {
+        role: roleLabel,
+        round,
+        difficulty,
+        count,
+        company,
+        resumeText: roundDef.resume ? resumeText.trim() : undefined,
+      };
+      const res = await genFn({ data: payload });
       setQuestions(res.questions);
       setAnswers(new Array(res.questions.length).fill(""));
       setCurrent(0);
@@ -209,11 +399,16 @@ function MockInterviewPage() {
 
   const finish = async () => {
     stopSpeakingBrowser();
+    stopRecording();
     setScoring(true);
     try {
-      const res = await evalFn({
-        data: { role, round, answers: questions.map((q, i) => ({ question: q.question, answer: answers[i] ?? "" })) },
-      });
+      const payload = {
+        role: roleLabel,
+        round,
+        answers: questions.map((q, i) => ({ question: q.question, answer: answers[i] ?? "" })),
+        resumeText: roundDef.resume ? resumeText.trim() : undefined,
+      };
+      const res = await evalFn({ data: payload });
       setFeedback(res);
       window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (e) {
@@ -225,6 +420,7 @@ function MockInterviewPage() {
 
   const reset = () => {
     stopSpeakingBrowser();
+    stopRecording();
     setQuestions([]);
     setAnswers([]);
     setFeedback(null);
@@ -240,7 +436,7 @@ function MockInterviewPage() {
           Rehearse the round that <span className="text-gradient">actually decides it</span>
         </h1>
         <p className="mt-3 text-muted-foreground max-w-2xl">
-          Pick a role and a round. SkillCraft plays the interviewer, then scores every answer with a model response you can learn from.
+          Pick a round and tell us about you. SkillCraft plays the interviewer, then scores every answer with a model response you can learn from.
         </p>
 
         {/* Setup */}
@@ -252,7 +448,7 @@ function MockInterviewPage() {
                 {ROUNDS.map((r) => (
                   <button
                     key={r.id}
-                    onClick={() => setRound(r.id)}
+                    onClick={() => selectRound(r.id)}
                     className={`text-left rounded-xl border p-4 transition-colors ${
                       round === r.id ? "border-primary bg-primary/10" : "border-border/60 hover:border-primary/40"
                     }`}
@@ -264,25 +460,54 @@ function MockInterviewPage() {
               </div>
             </div>
 
-            <div className="grid sm:grid-cols-2 gap-4">
-              <div>
-                <p className="text-xs font-mono uppercase tracking-wider text-muted-foreground mb-2">Role</p>
-                <select
-                  value={role}
-                  onChange={(e) => setRole(e.target.value)}
-                  className="w-full rounded-lg border border-border/60 bg-background px-3 py-2 text-sm"
-                >
-                  {ROLES.map((r) => (
-                    <option key={r} value={r}>
-                      {r}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <p className="text-xs font-mono uppercase tracking-wider text-muted-foreground mb-2">Target company (optional)</p>
-                <Input value={company} onChange={(e) => setCompany(e.target.value)} placeholder="e.g. Google, Zoho, a startup" />
-              </div>
+            {/* Round-specific field(s). The key makes it animate again when the round changes. */}
+            <div key={round} className="grid sm:grid-cols-2 gap-4 animate-fade-up">
+              {roundDef.resume ? (
+                <div className="sm:col-span-2">
+                  <p className="text-xs font-mono uppercase tracking-wider text-muted-foreground mb-2">
+                    {roundDef.fieldLabel}
+                  </p>
+                  <Textarea
+                    value={resumeText}
+                    onChange={(e) => setResumeText(e.target.value)}
+                    maxLength={6000}
+                    placeholder="Paste your resume text, or describe 2–3 projects: what you built, the tech stack, your role and the results…"
+                    className="min-h-40"
+                  />
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    {resumeText.length}/6000 · The interviewer will only ask about what you write here.
+                  </p>
+                </div>
+              ) : (
+                <div>
+                  <p className="text-xs font-mono uppercase tracking-wider text-muted-foreground mb-2">
+                    {roundDef.fieldLabel}
+                  </p>
+                  <select
+                    value={focus}
+                    onChange={(e) => setFocus(e.target.value)}
+                    className="w-full rounded-lg border border-border/60 bg-background px-3 py-2 text-sm"
+                  >
+                    {roundDef.options.map((o) => (
+                      <option key={o} value={o}>
+                        {o}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              {!roundDef.resume && (
+                <div>
+                  <p className="text-xs font-mono uppercase tracking-wider text-muted-foreground mb-2">Target company (optional)</p>
+                  <Input value={company} onChange={(e) => setCompany(e.target.value)} placeholder="e.g. Google, Zoho, a startup" />
+                </div>
+              )}
+              {roundDef.resume && (
+                <div className="sm:col-span-2">
+                  <p className="text-xs font-mono uppercase tracking-wider text-muted-foreground mb-2">Target company (optional)</p>
+                  <Input value={company} onChange={(e) => setCompany(e.target.value)} placeholder="e.g. Google, Zoho, a startup" />
+                </div>
+              )}
             </div>
 
             <div className="grid sm:grid-cols-2 gap-4">
@@ -349,7 +574,7 @@ function MockInterviewPage() {
               <span className="font-mono uppercase tracking-wider">
                 Question {current + 1} of {questions.length}
               </span>
-              <span className="capitalize">{round} · {role}</span>
+              <span className="capitalize">{round} · {shortLabel}</span>
             </div>
             <div className="mt-3 h-1.5 w-full rounded-full bg-muted overflow-hidden">
               <div
@@ -385,7 +610,9 @@ function MockInterviewPage() {
               <div className="text-sm">
                 <p className="font-medium">{recording ? "Listening… speak your answer" : "Answer with your voice"}</p>
                 <p className="text-xs text-muted-foreground">
-                  {recording ? "Tap the square when you're done." : "Tap the mic, speak naturally, and it becomes text below."}
+                  {recording
+                    ? "Take your time, pauses are fine. Tap the square when you're done."
+                    : "Tap the mic, speak naturally, and it becomes text below."}
                 </p>
               </div>
             </div>
@@ -393,8 +620,12 @@ function MockInterviewPage() {
             <Textarea
               value={answers[current] ?? ""}
               onChange={(e) => {
+                const value = e.target.value;
+                // If you type while the mic is on, keep what you typed as the new starting text.
+                baseRef.current = value;
+                committedRef.current = "";
                 const next = [...answers];
-                next[current] = e.target.value;
+                next[current] = value;
                 setAnswers(next);
               }}
               placeholder="Your spoken answer appears here — you can edit or type instead…"

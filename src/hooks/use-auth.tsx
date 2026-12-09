@@ -9,7 +9,12 @@ type AuthCtx = {
   signOut: () => Promise<void>;
 };
 
-const Ctx = createContext<AuthCtx>({ user: null, session: null, loading: true, signOut: async () => {} });
+const Ctx = createContext<AuthCtx>({
+  user: null,
+  session: null,
+  loading: true,
+  signOut: async () => {},
+});
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
@@ -20,10 +25,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setSession(s);
       setLoading(false);
     });
-    supabase.auth.getSession().then(({ data }) => {
-      setSession(data.session);
-      setLoading(false);
-    });
+
+    supabase.auth
+      .getSession()
+      .then(async ({ data, error }) => {
+        if (error) {
+          // Stale or invalid saved session (for example "Refresh Token Not Found"):
+          // clear it locally so the user can sign in cleanly.
+          console.warn("[auth] clearing invalid session:", error.message);
+          await supabase.auth.signOut({ scope: "local" });
+          setSession(null);
+        } else {
+          setSession(data.session);
+        }
+        setLoading(false);
+      })
+      .catch(async (err) => {
+        console.warn("[auth] session check failed:", err);
+        await supabase.auth.signOut({ scope: "local" }).catch(() => {});
+        setSession(null);
+        setLoading(false);
+      });
+
     return () => sub.subscription.unsubscribe();
   }, []);
 

@@ -1,8 +1,11 @@
 import { createFileRoute, Link, notFound } from "@tanstack/react-router";
+import { useEffect, useState } from "react";
 import { Clock, Users, Star, BookOpen, Award, CheckCircle2, ArrowLeft, Play } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { getCourse, courses, type Course } from "@/lib/courses";
 import { CourseCard } from "@/components/site/CourseCard";
+import { supabase } from "@/integrations/supabase/client";
+import { useAuth } from "@/hooks/use-auth";
 
 export const Route = createFileRoute("/courses/$slug")({
   loader: ({ params }) => {
@@ -33,7 +36,41 @@ export const Route = createFileRoute("/courses/$slug")({
 
 function CourseDetail() {
   const { course: c } = Route.useLoaderData() as { course: Course };
+  const { user } = useAuth();
   const related = courses.filter((x) => x.slug !== c.slug && x.category === c.category).slice(0, 3);
+
+  const [doneIds, setDoneIds] = useState<Set<string>>(new Set());
+  useEffect(() => {
+    if (!user) {
+      setDoneIds(new Set());
+      return;
+    }
+    let cancelled = false;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (supabase as any)
+      .from("lesson_progress")
+      .select("lesson_id")
+      .eq("user_id", user.id)
+      .eq("course_slug", c.slug)
+      .then(({ data }: { data: { lesson_id: string }[] | null }) => {
+        if (!cancelled) setDoneIds(new Set((data ?? []).map((d) => d.lesson_id)));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id, c.slug]);
+
+  const allLessons = c.curriculum.flatMap((m) => m.lessons);
+  const doneCount = allLessons.filter((l) => doneIds.has(l.videoId)).length;
+  const pct = allLessons.length ? Math.round((doneCount / allLessons.length) * 100) : 0;
+  const resumeLesson = allLessons.find((l) => !doneIds.has(l.videoId)) ?? allLessons[0];
+  const ctaLabel = doneCount === 0 ? "Start watching" : doneCount >= allLessons.length ? "Review course" : "Continue learning";
+  const initials = c.instructor.name
+    .replace(/^(Dr|Prof)\.?\s+/i, "")
+    .split(" ")
+    .map((p) => p[0])
+    .slice(0, 2)
+    .join("");
 
   return (
     <div>
@@ -80,6 +117,19 @@ function CourseDetail() {
                     allowFullScreen
                   />
                 </div>
+
+                {user && doneCount > 0 && (
+                  <div className="mb-5">
+                    <div className="mb-1.5 flex items-center justify-between text-xs">
+                      <span className="text-muted-foreground">Your progress</span>
+                      <span className="font-medium">{doneCount}/{allLessons.length} · {pct}%</span>
+                    </div>
+                    <div className="h-1.5 overflow-hidden rounded-full bg-secondary">
+                      <div className="h-full bg-gradient-primary transition-all" style={{ width: `${pct}%` }} />
+                    </div>
+                  </div>
+                )}
+
                 <div className="flex items-baseline gap-3 mb-2">
                   {c.price === 0 ? (
                     <>
@@ -102,8 +152,8 @@ function CourseDetail() {
                 </div>
                 <p className="text-xs text-muted-foreground mb-5">Lifetime access · Certificate included</p>
                 <Button variant="hero" size="lg" className="w-full" asChild>
-                  <Link to="/courses/$slug/watch" params={{ slug: c.slug }}>
-                    <Play className="mr-1.5" /> Start watching
+                  <Link to="/courses/$slug/watch" params={{ slug: c.slug }} search={{ lesson: resumeLesson?.videoId }}>
+                    <Play className="mr-1.5" /> {ctaLabel}
                   </Link>
                 </Button>
                 <Button variant="glow" size="lg" className="w-full mt-2" asChild>
@@ -123,6 +173,12 @@ function CourseDetail() {
                     </div>
                   ))}
                 </div>
+
+                {!user && (
+                  <Link to="/auth" className="mt-5 block text-xs text-muted-foreground hover:text-foreground">
+                    Sign in to track progress and earn XP →
+                  </Link>
+                )}
               </div>
             </aside>
           </div>
@@ -147,33 +203,64 @@ function CourseDetail() {
       </section>
 
       <section className="py-16 border-t border-border/50">
+        <div className="mx-auto max-w-7xl px-6 grid lg:grid-cols-3 gap-12">
+          <div>
+            <h2 className="font-display text-2xl font-bold mb-3">Your instructor</h2>
+            <p className="text-sm text-muted-foreground">Learn from someone who does this for a living.</p>
+          </div>
+          <div className="lg:col-span-2 flex items-center gap-4 p-5 rounded-2xl glass border-border/60">
+            <div className="h-14 w-14 rounded-full bg-gradient-primary flex items-center justify-center font-display font-bold text-primary-foreground shadow-glow">
+              {initials}
+            </div>
+            <div>
+              <div className="font-display font-semibold">{c.instructor.name}</div>
+              <div className="text-sm text-muted-foreground">{c.instructor.title}</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section className="py-16 border-t border-border/50">
         <div className="mx-auto max-w-7xl px-6">
           <h2 className="font-display text-3xl font-bold mb-10">Curriculum</h2>
           <div className="space-y-3 max-w-3xl">
-            {c.curriculum.map((mod, i) => (
-              <details key={i} className="group rounded-xl bg-gradient-card border border-border/60 overflow-hidden" open={i === 0}>
-                <summary className="flex items-center justify-between p-5 cursor-pointer list-none">
-                  <div className="flex items-center gap-4">
-                    <span className="font-mono text-xs text-primary">M{String(i + 1).padStart(2, "0")}</span>
-                    <span className="font-display font-semibold">{mod.title}</span>
+            {c.curriculum.map((mod, i) => {
+              const modDone = mod.lessons.filter((l) => doneIds.has(l.videoId)).length;
+              return (
+                <details key={i} className="group rounded-xl bg-gradient-card border border-border/60 overflow-hidden" open={i === 0}>
+                  <summary className="flex items-center justify-between p-5 cursor-pointer list-none">
+                    <div className="flex items-center gap-4">
+                      <span className="font-mono text-xs text-primary">M{String(i + 1).padStart(2, "0")}</span>
+                      <span className="font-display font-semibold">{mod.title}</span>
+                    </div>
+                    <span className="text-xs text-muted-foreground">
+                      {user && modDone > 0 ? `${modDone}/${mod.lessons.length} done` : `${mod.lessons.length} lessons`}
+                    </span>
+                  </summary>
+                  <div className="px-5 pb-5 space-y-1">
+                    {mod.lessons.map((l, j) => (
+                      <Link
+                        key={j}
+                        to="/courses/$slug/watch"
+                        params={{ slug: c.slug }}
+                        search={{ lesson: l.videoId }}
+                        className="flex items-center justify-between gap-3 text-sm text-muted-foreground py-2 px-2 -mx-2 rounded-lg hover:bg-muted/50 hover:text-foreground transition-colors"
+                      >
+                        <span className="flex items-center gap-3">
+                          {doneIds.has(l.videoId) ? (
+                            <CheckCircle2 className="h-3.5 w-3.5 text-success" />
+                          ) : (
+                            <Play className="h-3.5 w-3.5 text-primary" />
+                          )}
+                          {l.title}
+                        </span>
+                        <span className="text-xs">{l.duration}</span>
+                      </Link>
+                    ))}
                   </div>
-                  <span className="text-xs text-muted-foreground">{mod.lessons.length} lessons</span>
-                </summary>
-                <div className="px-5 pb-5 space-y-1">
-                  {mod.lessons.map((l, j) => (
-                    <Link
-                      key={j}
-                      to="/courses/$slug/watch"
-                      params={{ slug: c.slug }}
-                      className="flex items-center justify-between gap-3 text-sm text-muted-foreground py-2 px-2 -mx-2 rounded-lg hover:bg-muted/50 hover:text-foreground transition-colors"
-                    >
-                      <span className="flex items-center gap-3"><Play className="h-3.5 w-3.5 text-primary" />{l.title}</span>
-                      <span className="text-xs">{l.duration}</span>
-                    </Link>
-                  ))}
-                </div>
-              </details>
-            ))}
+                </details>
+              );
+            })}
           </div>
         </div>
       </section>
